@@ -1,0 +1,216 @@
+trigger:
+  branches:
+    include:
+      - main
+
+pr:
+  branches:
+    include:
+      - main
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  terraformVersion: '1.9.8'
+  workingDirectory: '$(System.DefaultWorkingDirectory)/environments/preprod'
+  azureServiceConnection: 'Azure-Service-Connection'
+
+stages:
+
+# ==========================================================
+# STAGE 1 - VALIDATE
+# ==========================================================
+
+- stage: Validate
+  displayName: 'Terraform Validate'
+
+  jobs:
+  - job: TerraformValidate
+    displayName: 'Terraform Validate'
+
+    steps:
+
+    - checkout: self
+
+    # Install Terraform
+    - task: TerraformInstaller@1
+      displayName: 'Install Terraform'
+      inputs:
+        terraformVersion: '$(terraformVersion)'
+
+    # Check Terraform version
+    - script: |
+        terraform version
+      displayName: 'Terraform Version'
+
+    # Terraform Format Check
+    - script: |
+        cd "$(workingDirectory)"
+        terraform fmt -check -recursive
+      displayName: 'Terraform Format Check'
+
+    # Terraform Init
+    - task: AzureCLI@2
+      displayName: 'Terraform Init'
+      inputs:
+        azureSubscription: '$(azureServiceConnection)'
+        scriptType: 'bash'
+        scriptLocation: 'inlineScript'
+        inlineScript: |
+          cd "$(workingDirectory)"
+
+          export ARM_USE_AZURECLI=true
+          export ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+
+          terraform init -input=false
+
+    # Terraform Validate
+    - task: AzureCLI@2
+      displayName: 'Terraform Validate'
+      inputs:
+        azureSubscription: '$(azureServiceConnection)'
+        scriptType: 'bash'
+        scriptLocation: 'inlineScript'
+        inlineScript: |
+          cd "$(workingDirectory)"
+
+          export ARM_USE_AZURECLI=true
+          export ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+
+          terraform validate
+
+
+# ==========================================================
+# STAGE 2 - PLAN
+# ==========================================================
+
+- stage: Plan
+  displayName: 'Terraform Plan'
+  dependsOn: Validate
+  condition: succeeded()
+
+  jobs:
+  - job: TerraformPlan
+    displayName: 'Terraform Plan'
+
+    steps:
+
+    - checkout: self
+
+    # Install Terraform
+    - task: TerraformInstaller@1
+      displayName: 'Install Terraform'
+      inputs:
+        terraformVersion: '$(terraformVersion)'
+
+    # Terraform Init
+    - task: AzureCLI@2
+      displayName: 'Terraform Init'
+      inputs:
+        azureSubscription: '$(azureServiceConnection)'
+        scriptType: 'bash'
+        scriptLocation: 'inlineScript'
+        inlineScript: |
+          cd "$(workingDirectory)"
+
+          export ARM_USE_AZURECLI=true
+          export ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+
+          terraform init -input=false
+
+    # Terraform Plan
+    - task: AzureCLI@2
+      displayName: 'Terraform Plan'
+      inputs:
+        azureSubscription: '$(azureServiceConnection)'
+        scriptType: 'bash'
+        scriptLocation: 'inlineScript'
+        inlineScript: |
+          cd "$(workingDirectory)"
+
+          export ARM_USE_AZURECLI=true
+          export ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+
+          terraform plan \
+            -input=false \
+            -var-file="terraform.tfvars" \
+            -out="$(Build.ArtifactStagingDirectory)/terraform.tfplan"
+
+    # Publish Plan
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish Terraform Plan'
+      inputs:
+        targetPath: '$(Build.ArtifactStagingDirectory)/terraform.tfplan'
+        artifact: 'terraform-plan'
+
+
+# ==========================================================
+# STAGE 3 - APPLY
+# ==========================================================
+
+- stage: Apply
+  displayName: 'Terraform Apply'
+  dependsOn: Plan
+  condition: succeeded()
+
+  jobs:
+
+  # Deployment job allows Azure DevOps Environment approval
+  - deployment: TerraformApply
+    displayName: 'Terraform Apply - Preprod'
+
+    environment: 'preprod'
+
+    strategy:
+      runOnce:
+        deploy:
+
+          steps:
+
+          - checkout: self
+
+          # Install Terraform
+          - task: TerraformInstaller@1
+            displayName: 'Install Terraform'
+            inputs:
+              terraformVersion: '$(terraformVersion)'
+
+          # Download Plan Artifact
+          - task: DownloadPipelineArtifact@2
+            displayName: 'Download Terraform Plan'
+            inputs:
+              artifact: 'terraform-plan'
+              path: '$(Pipeline.Workspace)/terraform-plan'
+
+          # Terraform Init
+          - task: AzureCLI@2
+            displayName: 'Terraform Init'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                cd "$(workingDirectory)"
+
+                export ARM_USE_AZURECLI=true
+                export ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+
+                terraform init -input=false
+
+          # Terraform Apply
+          - task: AzureCLI@2
+            displayName: 'Terraform Apply'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                cd "$(workingDirectory)"
+
+                export ARM_USE_AZURECLI=true
+                export ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+
+                terraform apply \
+                  -input=false \
+                  "$(Pipeline.Workspace)/terraform-plan/terraform.tfplan"
